@@ -274,8 +274,8 @@ def secure_headers(resp):
     return resp
 
 
-def bad(msg, code=400, **extra):
-    return jsonify(error=msg, **extra), code
+def bad(msg, status=400, **extra):
+    return jsonify(error=msg, **extra), status
 
 
 # ───────────────────────── users, roles, plans ─────────────────────────
@@ -716,7 +716,14 @@ def normalize_graph(g):
         if n.get("type") == "image":
             n["type"] = "message"
             n["data"]["_legacy_image"] = n["data"].get("image_url", "")
-    return {"start": str(start or ""), "nodes": nodes}
+    return {"start": str(start or ""), "nodes": nodes, "trigger_pos": g.get("trigger_pos") or None}
+
+
+def _coord(v):
+    try:
+        return max(0, min(5000, int(float(v))))
+    except (TypeError, ValueError):
+        return 0
 
 
 def validate_graph(graph, number):
@@ -756,7 +763,7 @@ def validate_graph(graph, number):
                 bb = {"title": title, "action": act, "next_id": str(b.get("next_id") or ""), "text": str(b.get("text") or "")[:1024],
                       "url": str(b.get("url") or "").strip()[:500], "form_id": int(b.get("form_id") or 0), "status": b.get("status") or ""}
                 if act == "next" and bb["next_id"] not in ids:
-                    return None, f"{label}: button “{title}” needs a step to go to"
+                    return None, f"{label}: button “{title}” is not connected to a step yet. Drag from its dot to another card"
                 if act == "text" and not bb["text"]:
                     return None, f"{label}: button “{title}” needs a reply text"
                 if act == "url" and not re.match(r"https?://", bb["url"]):
@@ -786,11 +793,13 @@ def validate_graph(graph, number):
             if d.get("status") not in LEAD_STATUSES:
                 return None, f"{label}: pick a lead status"
             out.update(status=d["status"], body=str(d.get("body") or "").strip()[:1024])
-        clean.append({"id": nid, "type": typ, "title": str(n.get("title") or "")[:40], "data": out})
-    start = str(graph.get("start") or clean[0]["id"])
+        clean.append({"id": nid, "type": typ, "title": str(n.get("title") or "")[:40], "data": out,
+                      "x": _coord(n.get("x")), "y": _coord(n.get("y"))})
+    start = str(graph.get("start") or "")
     if start not in ids:
-        return None, "Choose which step starts the automation"
-    return {"start": start, "nodes": clean}, ""
+        return None, "Connect the Trigger card to the first step of your automation"
+    tp = graph.get("trigger_pos") or {}
+    return {"start": start, "nodes": clean, "trigger_pos": {"x": _coord(tp.get("x")), "y": _coord(tp.get("y"))}}, ""
 
 
 def send_form_node(number, lead, form_id):
