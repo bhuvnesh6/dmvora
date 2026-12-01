@@ -405,7 +405,7 @@ function fRender(){$('fflds').innerHTML=FM.fields.map((f,i)=>`<div class="fld"><
   <div><input maxlength="20" placeholder="Question label" value="${esc(f.label)}" oninput="FM.fields[${i}].label=this.value">${['dropdown','radio','checkbox'].includes(f.type)?`<textarea rows="3" placeholder="One option per line" style="margin-top:6px" oninput="FM.fields[${i}].options=this.value">${esc(f.options)}</textarea>`:''}</div>
   <label class="check" style="padding:6px 0"><input type="checkbox" ${f.required?'checked':''} onchange="FM.fields[${i}].required=this.checked"> Required</label><button class="xbtn" onclick="FM.fields.splice(${i},1);fRender()">✕</button></div>`).join('')}
 
-/* ───────── media ───────── */
+/* ───────── media file ───────── */
 PAGES.media=async()=>{
   view(`${sectionHead('REUSABLE FILES','Media library','Upload once, reuse everywhere: template headers, automation cards and inbox replies.')}
   <div class="drop"><label class="btn primary" style="cursor:pointer">⬆ Upload files<input type="file" hidden multiple id="mUp"></label><div class="sub2" style="margin-top:8px">JPG, PNG (≤5 MB) · MP4, 3GP (≤16 MB) · PDF, DOC, XLS, PPT, TXT, CSV (≤16 MB)</div></div>
