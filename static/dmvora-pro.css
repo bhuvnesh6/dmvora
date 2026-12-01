@@ -195,7 +195,7 @@
 /* ===== LAYOUT FIX: sidebar scrolls inside its own box, page does not spill ===== */
 /* (these are global on purpose, the rest of this file is scoped under .dx) */
 html, body { height: 100%; }
-body { margin: 0; overflow: hidden; }
+body.app-body { margin: 0; overflow: hidden; }
 
 .shell {
   height: 100vh !important;
@@ -248,3 +248,41 @@ body { margin: 0; overflow: hidden; }
 }
 
 /*css end*\
+
+
+/* ===== SIGNUP / LOGIN: no overflow, page scrolls ===== */
+.login-body.dx{
+  height:auto !important; min-height:100vh; overflow-y:auto !important; overflow-x:hidden;
+  display:flex; align-items:flex-start; justify-content:center; padding:28px 16px; box-sizing:border-box;
+}
+.login-body.dx .login-card{ width:100%; max-width:480px; box-sizing:border-box; margin:auto; }
+.login-body.dx .login-card *{ box-sizing:border-box; }
+.login-body.dx .login-card input,
+.login-body.dx .login-card select{ width:100%; min-width:0; max-width:100%; }
+.login-body.dx .row2{ grid-template-columns:minmax(0,1fr) minmax(0,1fr); }
+.login-body.dx .row2 > div{ min-width:0; }
+@media(max-width:520px){ .login-body.dx .row2{ grid-template-columns:1fr; } }
+
+/* ===== AUTOMATION CANVAS: bigger workspace, smaller cards, slimmer side panels ===== */
+@media(min-width:1101px){
+  .dx .b3{ grid-template-columns:112px minmax(0,1fr) 290px; gap:10px; height:calc(100vh - 175px); min-height:640px; }
+}
+.dx .cv-in{ width:5000px; height:3200px; }            /* server accepts positions up to 5000 */
+.dx .pal{ padding:8px; }
+.dx .pal b{ margin-bottom:8px; }
+.dx .pal-i{ padding:7px 8px; font-size:12px; margin-bottom:6px; }
+.dx .pal small{ display:none; }
+.dx .insp{ padding:12px; font-size:12.5px; }
+.dx .insp .fl{ margin:9px 0 4px; }
+
+.dx .nd{ width:196px; border-radius:10px; }
+.dx .nd.trig{ width:190px !important; }
+.dx .nd-h{ padding:6px 8px 6px 11px; gap:6px; }
+.dx .nd-h b{ font-size:11.5px; }
+.dx .nd-no{ width:17px; height:17px; font-size:9.5px; }
+.dx .nd-b{ padding:6px 10px; font-size:11px; max-height:52px; line-height:1.35; }
+.dx .nd-row{ padding:5px 10px; font-size:11px; }
+.dx .nd-media{ font-size:10px; padding:1px 6px; margin-bottom:3px; }
+.dx .port{ width:12px; height:12px; }
+.dx .port.in{ left:-9px; margin-top:-6px; }
+.dx .port.out{ right:-7px; margin-top:-6px; }

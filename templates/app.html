@@ -3,7 +3,7 @@
 <meta name="csrf" content="{{ csrf_token }}">
 <title>DMvora · WhatsApp CRM</title><link rel="stylesheet" href="{{ url_for('static',filename='style.css') }}"><link rel="stylesheet" href="{{ url_for('static',filename='forms-studio.css') }}"><link rel="stylesheet" href="{{ url_for('static',filename='dmvora-pro.css') }}">
 <script src="https://checkout.razorpay.com/v1/checkout.js"></script></head>
-<body>{% raw %}<div class="shell">
+<body class="app-body">{% raw %}<div class="shell">
 <aside class="sidebar"><div class="brand"><span class="brand-mark">D</span><div><b>DMvora</b><small>WHATSAPP WORKSPACE</small></div></div>
 <div class="number-switch"><label>CONNECTED NUMBER</label><select id="numberSelect" onchange="setNumber(this.value)"><option value="">No number connected</option></select><small id="numberHint">Choose a business inbox</small></div>
 <nav class="nav" id="nav"></nav>
@@ -212,7 +212,7 @@ async function autoEdit(id){
   const a=id?S.autos.find(x=>x.id===id):null;
   FE=a?{id:a.id,name:a.name,trigger:a.trigger_type,keyword:a.keyword,match:a.match_type||'contains',enabled:!!a.enabled,start:a.graph.start,nodes:JSON.parse(JSON.stringify(a.graph.nodes)),tpos:a.graph.trigger_pos,sel:'trigger'}
      :{id:null,name:'Welcome flow',trigger:'keyword',keyword:'',match:'contains',enabled:true,start:'',nodes:[],tpos:null,sel:'trigger'};
-  if(!FE.nodes.length){const n=addNodeRaw('message',380,90);FE.start=n.id}
+  if(!FE.nodes.length){const n=addNodeRaw('message',290,60);FE.start=n.id}
   if(!FE.tpos||FE.nodes.some(n=>typeof n.x!=='number'||(n.x===0&&n.y===0&&FE.nodes.length>1)))cvArrange(true);
   renderEditor()}
 function cvArrange(silent){
@@ -221,10 +221,10 @@ function cvArrange(silent){
     if(n.type==='message'&&(d.buttons||[]).length)d.buttons.forEach(b=>{if(b.action==='next'&&b.next_id)outs.push(b.next_id)});else if(d.next_id)outs.push(d.next_id);
     outs.forEach(o=>{if(N(o)&&depth[o]===undefined){depth[o]=depth[id]+1;q.push(o)}})}
   const extra=Math.max(-1,...Object.values(depth))+1;FE.nodes.forEach(n=>{if(depth[n.id]===undefined)depth[n.id]=extra});
-  const rows={};FE.nodes.forEach(n=>{const dp=depth[n.id];rows[dp]=rows[dp]||0;n.x=380+dp*330;n.y=40+rows[dp]*270;rows[dp]++});
+  const rows={};FE.nodes.forEach(n=>{const dp=depth[n.id];rows[dp]=rows[dp]||0;n.x=290+dp*260;n.y=30+rows[dp]*210;rows[dp]++});
   FE.tpos={x:40,y:80};if(!silent){cvRender()}}
 function renderEditor(){
-  view(`<div class="section-head"><div><span class="eyebrow">${FE.id?'EDIT':'NEW'} AUTOMATION</span><h1>Flow builder</h1><p>Drag cards from the left. Pull from a card's blue dot to connect it. Each button has its own dot, so every choice can lead somewhere different.</p></div>
+  view(`<div class="section-head" style="margin-bottom:8px"><div><span class="eyebrow">${FE.id?'EDIT':'NEW'} AUTOMATION</span><h1 style="font-size:20px;margin:0">Flow builder</h1></div>
    <div class="flex"><input class="f" style="width:230px" value="${esc(FE.name)}" oninput="FE.name=this.value" placeholder="Automation name"><span class="check"><label class="switch"><input type="checkbox" ${FE.enabled?'checked':''} onchange="FE.enabled=this.checked"><i></i></label> Enabled</span>
    <button class="btn light" onclick="cvArrange()">⇄ Auto-arrange</button><button class="btn light" onclick="PAGES.automations()">Cancel</button><button class="btn primary" onclick="autoSave()">Save automation</button></div></div>
   <div class="b3"><div class="pal"><b>ADD CARD</b><div class="pal-i" draggable="true" data-type="message">💬 Message</div><div class="pal-i" draggable="true" data-type="template">📋 Template</div><div class="pal-i" draggable="true" data-type="form">▤ Form</div><div class="pal-i" draggable="true" data-type="status">🏷 Set status</div><small>Drag onto the canvas, or click to add. Click a card to edit it on the right.</small></div>
