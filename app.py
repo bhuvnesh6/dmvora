@@ -43,6 +43,10 @@ WEBHOOK_MAX_SKEW = int(os.getenv("WEBHOOK_MAX_SKEW", "300"))
 RZP_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "").strip()
 RZP_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET", "").strip()
 RZP_WEBHOOK_SECRET = os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()
+try:
+    MARKET_COMMISSION_PCT = max(0.0, min(90.0, float(os.getenv("MARKET_COMMISSION_PCT", "20"))))
+except ValueError:
+    MARKET_COMMISSION_PCT = 20.0
 
 LIMIT_KEYS = ("max_numbers", "max_members", "max_automations", "max_forms")
 MEMBER_PERMS = ("automations", "templates", "forms")
@@ -155,6 +159,18 @@ def init_db():
           kind TEXT NOT NULL, filename TEXT NOT NULL, stored_name TEXT NOT NULL, mime TEXT NOT NULL,
           size INTEGER DEFAULT 0, created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS event_dedup(event_key TEXT PRIMARY KEY, created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS market_listings(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, seller_id INTEGER NOT NULL, source_template_id INTEGER,
+          title TEXT NOT NULL, description TEXT DEFAULT '', industry TEXT DEFAULT '', category TEXT DEFAULT '',
+          language TEXT DEFAULT 'en_US', snapshot_json TEXT NOT NULL, price REAL NOT NULL, discount_price REAL NOT NULL,
+          status TEXT NOT NULL DEFAULT 'active', sales INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS market_orders(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, listing_id INTEGER NOT NULL, buyer_id INTEGER NOT NULL,
+          seller_id INTEGER NOT NULL, amount REAL NOT NULL, commission REAL NOT NULL DEFAULT 0,
+          seller_earning REAL NOT NULL DEFAULT 0, rzp_order_id TEXT UNIQUE, rzp_payment_id TEXT,
+          status TEXT DEFAULT 'created', created_at TEXT NOT NULL, paid_at TEXT);
+        CREATE INDEX IF NOT EXISTS idx_market_orders_buyer ON market_orders(buyer_id, listing_id, status);
         """)
         # upgrade older installs in place
         for table, col, ddl in (
@@ -2148,6 +2164,13 @@ def admin_delete_client(cid):
         c.execute("DELETE FROM media WHERE owner_id=?", (cid,))
         c.execute("DELETE FROM numbers WHERE owner_id=?", (cid,))
         c.execute("DELETE FROM payments WHERE user_id=?", (cid,))
+        for lr in c.execute("SELECT id,sales,snapshot_json FROM market_listings WHERE seller_id=?", (cid,)).fetchall():
+            if lr["sales"]:
+                c.execute("UPDATE market_listings SET status='archived' WHERE id=?", (lr["id"],))
+            else:
+                drop_snapshot_file(lr["snapshot_json"])
+                c.execute("DELETE FROM market_listings WHERE id=?", (lr["id"],))
+        c.execute("DELETE FROM market_orders WHERE buyer_id=?", (cid,))
         c.execute("DELETE FROM users WHERE owner_id=? AND role='member'", (cid,))
         c.execute("DELETE FROM users WHERE id=?", (cid,))
     for f in files:
@@ -2309,9 +2332,361 @@ def razorpay_webhook():
         ent = ev["payload"]["payment"]["entity"]
         if ev.get("event") in ("payment.captured", "order.paid"):
             settle_payment(ent.get("order_id", ""), ent.get("id", ""))
+            settle_market_order(ent.get("order_id", ""), ent.get("id", ""))
     except (ValueError, KeyError, TypeError):
         pass
     return jsonify(ok=True)
+
+
+# ───────────────────────── template marketplace ─────────────────────────
+MARKET_CATEGORIES = ("MARKETING", "UTILITY", "AUTHENTICATION")
+
+
+def _int(v, default=0):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_market_prices(d):
+    try:
+        price = round(float(d.get("price")), 2)
+        disc = round(float(d.get("discount_price")), 2)
+    except (TypeError, ValueError):
+        return None, None, "Enter both the price and the discount price"
+    if disc < 1:
+        return None, None, "Discount price must be at least ₹1"
+    if price < disc:
+        return None, None, "Price must be equal to or higher than the discount price"
+    if price > 100000:
+        return None, None, "Price can be at most ₹1,00,000"
+    return price, disc, ""
+
+
+def drop_snapshot_file(snapshot_json):
+    try:
+        f = (json.loads(snapshot_json or "{}").get("header_file") or {}).get("stored")
+        if f:
+            os.remove(os.path.join(MEDIA_DIR, os.path.basename(f)))
+    except (OSError, ValueError):
+        pass
+
+
+def build_market_snapshot(tpl, n):
+    """Freezes an approved template (incl. its header file) so the listing survives later edits/deletes."""
+    import shutil
+    comps = json.loads(tpl["components_json"] or "[]")
+    info = template_parts(comps)
+    if not info["body_text"]:
+        return None, "This template has no body text"
+    body_c = next((x for x in comps if x.get("type") == "BODY"), {})
+    ex = [str(x) for x in ((((body_c.get("example") or {}).get("body_text")) or [[]])[0])][:info["body_vars"]]
+    while len(ex) < info["body_vars"]:
+        ex.append("Sample")
+    snap = {"name": tpl["meta_name"], "language": tpl["language"], "category": (tpl["category"] or "UTILITY").upper(),
+            "body": info["body_text"], "body_examples": ex, "footer": info["footer"],
+            "header_type": "none", "header_text": "", "header_file": None, "buttons": []}
+    hf = info["header_format"]
+    if hf == "text":
+        h = next((x for x in comps if x.get("type") == "HEADER"), {})
+        if "{{" in (h.get("text") or ""):
+            return None, "Templates with a variable in the header text can't be sold yet"
+        snap.update(header_type="text", header_text=h.get("text", ""))
+    elif hf in ("image", "video", "document"):
+        m = get_media(tpl.get("header_media_id"), n["owner_id"])
+        if not m or m["kind"] != hf:
+            return None, f"Attach a {hf} file to this template (Templates → header file) before publishing"
+        src = os.path.join(MEDIA_DIR, m["stored_name"])
+        if not os.path.isfile(src):
+            return None, "The header file is missing on the server. Upload it again."
+        ext = m["filename"].rsplit(".", 1)[-1].lower()
+        stored = f"mk_{secrets.token_urlsafe(18)}.{ext}"
+        shutil.copyfile(src, os.path.join(MEDIA_DIR, stored))
+        snap.update(header_type=hf, header_file={"stored": stored, "filename": m["filename"]})
+    elif hf:
+        return None, "This header type is not supported in the marketplace"
+    for b in info["buttons"]:
+        bt = b.get("type")
+        if bt == "QUICK_REPLY":
+            snap["buttons"].append({"type": bt, "text": b.get("text", "")})
+        elif bt == "URL" and "{{" not in (b.get("url") or ""):
+            snap["buttons"].append({"type": bt, "text": b.get("text", ""), "url": b.get("url", "")})
+        elif bt == "PHONE_NUMBER":
+            snap["buttons"].append({"type": bt, "text": b.get("text", ""), "phone_number": b.get("phone_number", "")})
+        else:
+            drop_snapshot_file(json.dumps(snap))
+            return None, "Templates with dynamic URL, copy-code or flow buttons can't be sold yet"
+    return snap, ""
+
+
+def install_snapshot(n, snap):
+    """Creates the frozen template on the buyer's WABA. Returns (name, status, error)."""
+    import shutil
+    comps, media_id, ht = [], None, snap.get("header_type", "none")
+    if ht == "text":
+        comps.append({"type": "HEADER", "format": "TEXT", "text": snap.get("header_text", "")})
+    elif ht in ("image", "video", "document"):
+        if not META_APP_ID:
+            return None, None, "META_APP_ID is not configured on the server"
+        hf = snap.get("header_file") or {}
+        src = os.path.join(MEDIA_DIR, os.path.basename(hf.get("stored", "")))
+        if not hf or not os.path.isfile(src):
+            return None, None, "The header file of this template is no longer available"
+        ext = hf["filename"].rsplit(".", 1)[-1].lower()
+        token = secrets.token_urlsafe(24)
+        stored = f"{token}.{ext}"
+        shutil.copyfile(src, os.path.join(MEDIA_DIR, stored))
+        with db() as c:
+            media_id = c.execute("INSERT INTO media(owner_id,token,kind,filename,stored_name,mime,size,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                                 (n["owner_id"], token, ht, hf["filename"][:120], stored, MEDIA_MIME.get(ext, "application/octet-stream"),
+                                  os.path.getsize(src), now_iso())).lastrowid
+            row = dict(c.execute("SELECT * FROM media WHERE id=?", (media_id,)).fetchone())
+        handle, err = meta_upload_sample(n, row)
+        if not handle:
+            return None, None, f"Could not upload the header file to Meta: {err}"
+        comps.append({"type": "HEADER", "format": ht.upper(), "example": {"header_handle": [handle]}})
+    bc = {"type": "BODY", "text": snap["body"]}
+    if snap.get("body_examples"):
+        bc["example"] = {"body_text": [snap["body_examples"]]}
+    comps.append(bc)
+    if snap.get("footer"):
+        comps.append({"type": "FOOTER", "text": snap["footer"][:60]})
+    btns = sorted(snap.get("buttons") or [], key=lambda x: 0 if x["type"] == "QUICK_REPLY" else 1)
+    if btns:
+        comps.append({"type": "BUTTONS", "buttons": btns})
+    base = snap["name"][:90]
+    with db() as c:
+        exists = c.execute("SELECT 1 FROM templates WHERE number_id=? AND meta_name=?", (n["id"], base)).fetchone()
+    names = [base + "_" + secrets.token_hex(2)] if exists else [base, base + "_" + secrets.token_hex(2)]
+    res, name = {}, ""
+    for i, name in enumerate(names):
+        ok, res = meta_request(n, "POST", f"{n['waba_id']}/message_templates",
+                               json={"name": name, "language": snap["language"], "category": snap.get("category") or "UTILITY",
+                                     "allow_category_change": True, "components": comps})
+        if ok:
+            break
+        msg = meta_error(res).lower()
+        if i == len(names) - 1 or not any(w in msg for w in ("exist", "delet", "name")):
+            return None, None, meta_error(res)
+    with db() as c:
+        c.execute("""INSERT INTO templates(number_id,meta_name,language,category,status,components_json,header_format,header_media_id)
+                     VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(number_id,meta_name,language) DO UPDATE SET category=excluded.category,
+                     status=excluded.status,components_json=excluded.components_json,header_format=excluded.header_format,
+                     header_media_id=excluded.header_media_id""",
+                  (n["id"], name, snap["language"], res.get("category") or snap.get("category") or "UTILITY",
+                   res.get("status", "PENDING"), json.dumps(comps), ht if ht != "none" else "", media_id))
+    return name, res.get("status", "PENDING"), ""
+
+
+def market_listing(lid):
+    r = db_rows("SELECT * FROM market_listings WHERE id=?", (lid,))
+    return r[0] if r else None
+
+
+def market_owned(tid):
+    return {r["listing_id"] for r in db_rows("SELECT DISTINCT listing_id FROM market_orders WHERE buyer_id=? AND status='paid'", (tid,))}
+
+
+def ser_listing(r, tid, owned):
+    snap = json.loads(r["snapshot_json"] or "{}")
+    mine, bought = r["seller_id"] == tid, r["id"] in owned
+    has = mine or bought
+    body = snap.get("body", "")
+    price, disc = float(r["price"]), float(r["discount_price"])
+    d = {"id": r["id"], "title": r["title"], "description": r["description"], "industry": r["industry"],
+         "category": r["category"], "language": r["language"], "price": price, "discount_price": disc,
+         "discount_pct": round((1 - disc / price) * 100) if price > 0 and disc < price else 0,
+         "sales": r["sales"], "status": r["status"], "mine": mine, "purchased": bought, "has_access": has,
+         "seller": (r["seller_name"] if "seller_name" in r.keys() and r["seller_name"] else "Seller"),
+         "header_type": snap.get("header_type", "none"), "buttons_count": len(snap.get("buttons") or []),
+         "source_template_id": r["source_template_id"], "created_at": r["created_at"],
+         "preview": body if has else (body[:140] + ("…" if len(body) > 140 else ""))}
+    if has:
+        d["snapshot"] = {k: snap.get(k) for k in ("name", "body", "footer", "header_type", "header_text", "buttons", "body_examples")}
+    return d
+
+
+MARKET_SELECT = """SELECT l.*, COALESCE(NULLIF(u.business,''), u.name, 'Seller') seller_name
+                   FROM market_listings l LEFT JOIN users u ON u.id=l.seller_id"""
+
+
+@app.get("/api/market")
+@api_auth(need_plan=False)
+def market_browse():
+    tid = tenant_id()
+    q, cat, sort = request.args.get("q", "").strip(), request.args.get("category", "").upper(), request.args.get("sort", "new")
+    sql, args = MARKET_SELECT + " WHERE l.status='active' AND u.status='active'", []
+    if q:
+        sql += " AND (l.title LIKE ? OR l.description LIKE ? OR l.industry LIKE ?)"
+        args += [f"%{q}%"] * 3
+    if cat in MARKET_CATEGORIES:
+        sql += " AND l.category=?"
+        args.append(cat)
+    order = {"popular": "l.sales DESC, l.id DESC", "price_low": "l.discount_price ASC", "price_high": "l.discount_price DESC"}.get(sort, "l.id DESC")
+    rows = db_rows(sql + f" ORDER BY {order} LIMIT 200", args)
+    owned = market_owned(tid)
+    return jsonify(listings=[ser_listing(r, tid, owned) for r in rows], commission_pct=MARKET_COMMISSION_PCT)
+
+
+@app.get("/api/market/mine")
+@api_auth(need_plan=False)
+def market_mine():
+    tid = tenant_id()
+    owned = market_owned(tid)
+    mine = db_rows(MARKET_SELECT + " WHERE l.seller_id=? AND l.status!='archived' ORDER BY l.id DESC", (tid,))
+    bought = db_rows(MARKET_SELECT + """ WHERE l.id IN (SELECT listing_id FROM market_orders WHERE buyer_id=? AND status='paid')
+                     ORDER BY l.id DESC""", (tid,))
+    e = db_rows("""SELECT COUNT(*) n, COALESCE(SUM(amount),0) gross, COALESCE(SUM(seller_earning),0) earn
+                   FROM market_orders WHERE seller_id=? AND status='paid'""", (tid,))[0]
+    return jsonify(listings=[ser_listing(r, tid, owned) for r in mine], purchases=[ser_listing(r, tid, owned) for r in bought],
+                   earnings={"sales": e["n"], "gross": e["gross"], "earned": e["earn"]}, commission_pct=MARKET_COMMISSION_PCT)
+
+
+@app.post("/api/market/publish")
+@api_auth(roles=("admin", "client"), perm="templates")
+def market_publish():
+    d, tid = request.get_json(silent=True) or {}, tenant_id()
+    with db() as c:
+        t = c.execute("SELECT * FROM templates WHERE id=?", (_int(d.get("template_id")),)).fetchone()
+    n = accessible_number(t["number_id"]) if t else None
+    if not t or not n:
+        return bad("Template not found", 404)
+    if t["status"] != "APPROVED":
+        return bad("Only APPROVED templates can be published to the marketplace")
+    price, disc, err = parse_market_prices(d)
+    if err:
+        return bad(err)
+    title = str(d.get("title") or t["meta_name"]).strip()[:80]
+    if not title:
+        return bad("Enter a title")
+    if db_rows("SELECT 1 FROM market_listings WHERE seller_id=? AND source_template_id=? AND status IN ('active','unlisted')", (tid, t["id"])):
+        return bad("This template is already listed. Edit it from My listings.", 409)
+    snap, err = build_market_snapshot(dict(t), n)
+    if not snap:
+        return bad(err)
+    with db() as c:
+        lid = c.execute("""INSERT INTO market_listings(seller_id,source_template_id,title,description,industry,category,language,
+                           snapshot_json,price,discount_price,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,'active',?,?)""",
+                        (tid, t["id"], title, str(d.get("description") or "").strip()[:500], str(d.get("industry") or "").strip()[:40],
+                         snap["category"] if snap["category"] in MARKET_CATEGORIES else "UTILITY", t["language"],
+                         json.dumps(snap, ensure_ascii=False), price, disc, now_iso(), now_iso())).lastrowid
+    return jsonify(published=True, id=lid), 201
+
+
+@app.patch("/api/market/<int:lid>")
+@api_auth(roles=("admin", "client"), need_plan=False)
+def market_update(lid):
+    l = market_listing(lid)
+    if not l or not (l["seller_id"] == tenant_id() or current_user()["role"] == "admin"):
+        return bad("Listing not found", 404)
+    if l["status"] == "archived":
+        return bad("This listing was removed", 409)
+    d = request.get_json(silent=True) or {}
+    title = str(d.get("title", l["title"])).strip()[:80]
+    if not title:
+        return bad("Enter a title")
+    status = d.get("status", l["status"])
+    if status not in ("active", "unlisted"):
+        return bad("Invalid status")
+    price, disc = l["price"], l["discount_price"]
+    if "price" in d or "discount_price" in d:
+        price, disc, err = parse_market_prices({"price": d.get("price", l["price"]), "discount_price": d.get("discount_price", l["discount_price"])})
+        if err:
+            return bad(err)
+    with db() as c:
+        c.execute("UPDATE market_listings SET title=?,description=?,industry=?,price=?,discount_price=?,status=?,updated_at=? WHERE id=?",
+                  (title, str(d.get("description", l["description"])).strip()[:500], str(d.get("industry", l["industry"])).strip()[:40],
+                   price, disc, status, now_iso(), lid))
+    return jsonify(ok=True)
+
+
+@app.delete("/api/market/<int:lid>")
+@api_auth(roles=("admin", "client"), need_plan=False)
+def market_delete(lid):
+    l = market_listing(lid)
+    if not l or not (l["seller_id"] == tenant_id() or current_user()["role"] == "admin"):
+        return bad("Listing not found", 404)
+    with db() as c:
+        if l["sales"]:   # buyers keep access, so we only hide it
+            c.execute("UPDATE market_listings SET status='archived',updated_at=? WHERE id=?", (now_iso(), lid))
+            return jsonify(archived=True)
+        c.execute("DELETE FROM market_listings WHERE id=?", (lid,))
+    drop_snapshot_file(l["snapshot_json"])
+    return jsonify(deleted=True)
+
+
+@app.post("/api/market/<int:lid>/order")
+@api_auth(roles=("admin", "client"), need_plan=False)
+def market_order(lid):
+    if not (RZP_KEY_ID and RZP_KEY_SECRET):
+        return bad("Online payments are not configured yet. Please contact the admin.", 503)
+    l, tid = market_listing(lid), tenant_id()
+    if not l or l["status"] != "active":
+        return bad("This template is no longer available", 404)
+    if l["seller_id"] == tid:
+        return bad("This is your own template")
+    if lid in market_owned(tid):
+        return bad("You already own this template. Use Install.", 409)
+    price = float(l["discount_price"])
+    amount = int(round(price * 100))
+    if amount < 100:
+        return bad("Invalid price for this listing")
+    ok, o = rzp("POST", "orders", json={"amount": amount, "currency": "INR", "receipt": f"mk{tid}l{lid}t{int(time.time())}",
+                                        "notes": {"type": "market", "listing_id": str(lid), "buyer_id": str(tid)}})
+    if not ok:
+        return bad(((o.get("error") or {}).get("description")) or "Could not start the payment")
+    commission = round(price * MARKET_COMMISSION_PCT / 100, 2)
+    with db() as c:
+        c.execute("""INSERT INTO market_orders(listing_id,buyer_id,seller_id,amount,commission,seller_earning,rzp_order_id,status,created_at)
+                     VALUES(?,?,?,?,?,?,?,'created',?)""",
+                  (lid, tid, l["seller_id"], price, commission, round(price - commission, 2), o["id"], now_iso()))
+    return jsonify(order_id=o["id"], amount=amount, currency="INR", key_id=RZP_KEY_ID, description=f"Template: {l['title']}"[:250])
+
+
+def settle_market_order(order_id, payment_id):
+    """Idempotent: marks the order paid and counts the sale exactly once."""
+    with db() as c:
+        o = c.execute("SELECT * FROM market_orders WHERE rzp_order_id=?", (order_id,)).fetchone()
+        if not o:
+            return None
+        cur = c.execute("UPDATE market_orders SET status='paid',rzp_payment_id=?,paid_at=? WHERE id=? AND status!='paid'",
+                        (payment_id, now_iso(), o["id"]))
+        if cur.rowcount:
+            c.execute("UPDATE market_listings SET sales=sales+1 WHERE id=?", (o["listing_id"],))
+    return {"listing_id": o["listing_id"], "buyer_id": o["buyer_id"]}
+
+
+@app.post("/api/market/verify")
+@api_auth(roles=("admin", "client"), need_plan=False)
+def market_verify():
+    d = request.get_json(silent=True) or {}
+    oid, pid, sig = d.get("razorpay_order_id", ""), d.get("razorpay_payment_id", ""), d.get("razorpay_signature", "")
+    exp = hmac.new(RZP_KEY_SECRET.encode(), f"{oid}|{pid}".encode(), hashlib.sha256).hexdigest()
+    if not (oid and pid and sig) or not hmac.compare_digest(exp, sig):
+        return bad("Payment verification failed. If money was deducted, contact the admin.")
+    rows = db_rows("SELECT buyer_id FROM market_orders WHERE rzp_order_id=?", (oid,))
+    if not rows or rows[0]["buyer_id"] != tenant_id():
+        return bad("Order not found", 404)
+    res = settle_market_order(oid, pid)
+    return jsonify(ok=True, listing_id=(res or {}).get("listing_id"))
+
+
+@app.post("/api/market/<int:lid>/install")
+@api_auth(perm="templates")
+def market_install(lid):
+    tid = tenant_id()
+    n = accessible_number(_int((request.get_json(silent=True) or {}).get("number_id")))
+    if not n:
+        return bad("Select one of your WhatsApp numbers")
+    l = market_listing(lid)
+    if not l or not (l["seller_id"] == tid or lid in market_owned(tid)):
+        return bad("Buy this template first", 402)
+    snap = json.loads(l["snapshot_json"] or "{}")
+    name, status, err = install_snapshot(n, snap)
+    if not name:
+        return bad(err)
+    return jsonify(installed=True, name=name, status=status)
 
 
 @app.errorhandler(413)

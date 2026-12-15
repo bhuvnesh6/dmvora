@@ -547,4 +547,209 @@ PAGES.payments=async()=>{
 /* ───────── boot ───────── */
 (async()=>{try{await loadMe();await loadNumbers();go(S.me.plan.active||role()==='admin'?'overview':'billing')}
   catch(e){if(e.status!==401)document.getElementById('page-overview').innerHTML=`<div class="empty-state"><b>Could not load</b>${esc(e.message)}</div>`}})();
-</script>{% endraw %}</body></html>
+</script>{% endraw %}
+
+<script>
+(function(){
+const CSRF="{{ csrf_token }}";
+const $=(s,r=document)=>r.querySelector(s);
+const esc=s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const inr=n=>"₹"+Number(n).toLocaleString("en-IN",{maximumFractionDigits:2});
+const S={tab:"browse",q:"",cat:"",sort:"new",num:0,commission:20};
+
+async function api(path,opt){
+  opt=opt||{};
+  const o={method:opt.method||"GET",headers:{"X-CSRF-Token":CSRF}};
+  if(opt.body!==undefined){o.headers["Content-Type"]="application/json";o.body=JSON.stringify(opt.body);}
+  const r=await fetch(path,o);let d={};
+  try{d=await r.json();}catch(e){}
+  if(!r.ok)throw Object.assign(new Error(d.error||"Request failed"),{data:d,status:r.status});
+  return d;
+}
+function toast(msg,type){
+  let w=$("#mk-toasts");
+  if(!w){w=document.createElement("div");w.id="mk-toasts";w.className="dx";w.innerHTML='<div class="t2wrap"></div>';document.body.appendChild(w);}
+  const t=document.createElement("div");t.className="t2 "+(type||"");t.textContent=msg;
+  $(".t2wrap",w).appendChild(t);setTimeout(()=>t.remove(),4500);
+}
+function closeModal(){const m=$("#mk-modal");if(m)m.remove();}
+function modal(title,body,foot){
+  closeModal();
+  const w=document.createElement("div");w.className="dx";w.id="mk-modal";
+  w.innerHTML='<div class="overlay"><div class="modal"><div class="modal-head"><h3>'+esc(title)+'</h3><button class="x" data-x>✕</button></div><div class="modal-body">'+body+'</div><div class="modal-foot">'+foot+'</div></div></div>';
+  document.body.appendChild(w);$("[data-x]",w).onclick=closeModal;return w;
+}
+function loadRzp(){
+  return new Promise((res,rej)=>{
+    if(window.Razorpay)return res();
+    const s=document.createElement("script");s.src="https://checkout.razorpay.com/v1/checkout.js";
+    s.onload=res;s.onerror=()=>rej(new Error("Could not load Razorpay checkout"));document.head.appendChild(s);
+  });
+}
+
+/* ---------- views ---------- */
+function root(){
+  const c=$(".main .content")||$(".content")||$("main");
+  if(!c)return null;
+  let r=$("#mk-root");
+  if(!r||!c.contains(r)){c.innerHTML='<div class="dx" id="mk-root"></div>';r=$("#mk-root");}
+  return r;
+}
+function shell(){
+  const tabs=[["browse","Browse"],["sell","Sell a template"],["mine","My listings & purchases"]];
+  return '<div class="tabs">'+tabs.map(t=>'<button data-tab="'+t[0]+'" class="'+(S.tab===t[0]?"on":"")+'">'+t[1]+'</button>').join("")+'</div><div id="mk-body"><div class="sub2">Loading…</div></div>';
+}
+async function render(){
+  const r=root();if(!r)return;
+  r.innerHTML=shell();r.onclick=onClick;
+  const body=$("#mk-body",r);
+  try{
+    if(S.tab==="browse")await viewBrowse(body);
+    else if(S.tab==="sell")await viewSell(body);
+    else await viewMine(body);
+  }catch(e){body.innerHTML="";toast(e.message,"err");}
+}
+function card(l,mode){
+  let act="";
+  if(mode==="mine"){
+    act='<button class="btn sm" data-edit="'+l.id+'">Edit</button><button class="btn sm" data-toggle="'+l.id+'" data-st="'+l.status+'">'+(l.status==="active"?"Unlist":"List again")+'</button><button class="btn sm danger" data-del="'+l.id+'">Delete</button>';
+  }else if(l.mine){act='<span class="badge blue">Your listing</span>';}
+  else if(l.has_access){act='<button class="btn sm" data-install="'+l.id+'">Install to my number</button>';}
+  else{act='<button class="btn sm" data-buy="'+l.id+'">Buy for '+inr(l.discount_price)+'</button>';}
+  const chips=[l.industry,l.language,l.header_type!=="none"?l.header_type+" header":"",l.buttons_count?l.buttons_count+" button(s)":""].filter(Boolean).map(x=>'<span class="chip">'+esc(x)+'</span>').join("");
+  return '<div class="card"><div class="top"><h4>'+esc(l.title)+'</h4><span class="badge '+(l.status==="active"?"green":"amber")+'">'+esc(mode==="mine"?l.status:l.category)+'</span></div>'
+   +'<div class="mk-price"><b>'+inr(l.discount_price)+'</b>'+(l.discount_pct?'<s>'+inr(l.price)+'</s><span class="mk-off">'+l.discount_pct+'% off</span>':'')+'</div>'
+   +(l.description?'<p>'+esc(l.description)+'</p>':'')
+   +'<div class="tplbody">'+esc(l.preview)+'</div><div>'+chips+'</div>'
+   +'<div class="sub2">by '+esc(l.seller)+' · '+l.sales+' sold</div><div class="acts">'+act+'</div></div>';
+}
+async function viewBrowse(body){
+  const d=await api("/api/market?"+new URLSearchParams({q:S.q,category:S.cat,sort:S.sort}));
+  S.commission=d.commission_pct;
+  const opt=(v,t,cur)=>'<option value="'+v+'"'+(cur===v?" selected":"")+'>'+t+'</option>';
+  body.innerHTML='<div class="mk-bar"><input class="f" id="mk-q" placeholder="Search templates…" value="'+esc(S.q)+'">'
+   +'<select class="f" id="mk-cat">'+opt("","All categories",S.cat)+opt("MARKETING","Marketing",S.cat)+opt("UTILITY","Utility",S.cat)+opt("AUTHENTICATION","Authentication",S.cat)+'</select>'
+   +'<select class="f" id="mk-sort">'+opt("new","Newest",S.sort)+opt("popular","Most sold",S.sort)+opt("price_low","Price: low to high",S.sort)+opt("price_high","Price: high to low",S.sort)+'</select>'
+   +'<button class="btn" data-search>Search</button></div>'
+   +(d.listings.length?'<div class="cards">'+d.listings.map(l=>card(l,"browse")).join("")+'</div>':'<div class="panel"><div class="sub2">No templates found yet.</div></div>');
+  $("#mk-q",body).onkeydown=e=>{if(e.key==="Enter")doSearch();};
+}
+function doSearch(){S.q=$("#mk-q").value.trim();S.cat=$("#mk-cat").value;S.sort=$("#mk-sort").value;render();}
+
+async function viewSell(body){
+  const nums=(await api("/api/numbers")).numbers;
+  if(!nums.length){body.innerHTML='<div class="panel"><div class="sub2">Connect a WhatsApp number and get a template approved first.</div></div>';return;}
+  if(!nums.some(n=>n.id===S.num))S.num=nums[0].id;
+  const [t,m]=await Promise.all([api("/api/templates?number_id="+S.num),api("/api/market/mine")]);
+  const listed=new Set(m.listings.map(l=>l.source_template_id));
+  const ok=t.templates.filter(x=>x.status==="APPROVED");
+  body.innerHTML='<div class="help">Only APPROVED templates can be sold. You set a price and a discount price; buyers pay the discount price. The platform keeps '+S.commission+'% of each sale.</div>'
+   +'<div class="mk-bar"><select class="f" id="mk-num">'+nums.map(n=>'<option value="'+n.id+'"'+(n.id===S.num?" selected":"")+'>'+esc(n.display_phone||n.phone_number_id)+'</option>').join("")+'</select></div>'
+   +(ok.length?'<div class="cards">'+ok.map(x=>'<div class="card"><div class="top"><h4>'+esc(x.meta_name)+'</h4><span class="badge green">'+esc(x.category||"")+'</span></div><div class="tplbody">'+esc(x.body_text)+'</div><div class="acts">'
+     +(listed.has(x.id)?'<span class="badge blue">Already listed</span>':'<button class="btn sm" data-publish="'+x.id+'" data-name="'+esc(x.meta_name)+'">Publish to marketplace</button>')+'</div></div>').join("")+'</div>'
+     :'<div class="panel"><div class="sub2">No approved templates on this number yet.</div></div>');
+  $("#mk-num",body).onchange=e=>{S.num=+e.target.value;render();};
+}
+
+async function viewMine(body){
+  const d=await api("/api/market/mine");S.commission=d.commission_pct;
+  body.innerHTML='<div class="mk-stats"><div>Templates sold<b>'+d.earnings.sales+'</b></div><div>Total sales<b>'+inr(d.earnings.gross)+'</b></div><div>Your earnings<b>'+inr(d.earnings.earned)+'</b></div></div>'
+   +'<div class="mk-sec">My listings</div>'+(d.listings.length?'<div class="cards">'+d.listings.map(l=>card(l,"mine")).join("")+'</div>':'<div class="sub2">You have not published anything yet.</div>')
+   +'<div class="mk-sec">Purchased templates</div>'+(d.purchases.length?'<div class="cards">'+d.purchases.map(l=>card(l,"browse")).join("")+'</div>':'<div class="sub2">No purchases yet.</div>');
+  S._mine=d.listings;
+}
+
+/* ---------- actions ---------- */
+function priceForm(v){
+  v=v||{};
+  return '<label class="fl">Title</label><input class="f" id="mk-title" maxlength="80" value="'+esc(v.title||"")+'">'
+   +'<label class="fl">Description <small>(what is this template good for?)</small></label><textarea class="f" id="mk-desc" rows="3" maxlength="500">'+esc(v.description||"")+'</textarea>'
+   +'<label class="fl">Industry <small>(e.g. Real estate, Education)</small></label><input class="f" id="mk-ind" maxlength="40" value="'+esc(v.industry||"")+'">'
+   +'<div class="row2"><div><label class="fl">Price (₹)</label><input class="f" id="mk-price" type="number" min="1" step="0.01" value="'+(v.price||"")+'"></div>'
+   +'<div><label class="fl">Discount price (₹) <small>buyer pays this</small></label><input class="f" id="mk-disc" type="number" min="1" step="0.01" value="'+(v.discount_price||"")+'"></div></div>'
+   +'<div class="sub2" id="mk-earn" style="margin-top:10px"></div>';
+}
+function wireEarn(m){
+  const upd=()=>{const d=parseFloat($("#mk-disc",m).value);
+    $("#mk-earn",m).textContent=d>0?"Buyer pays "+inr(d)+" · you earn "+inr(d-d*S.commission/100)+" after "+S.commission+"% platform fee":"";};
+  $("#mk-disc",m).oninput=upd;upd();
+}
+const vals=m=>({title:$("#mk-title",m).value.trim(),description:$("#mk-desc",m).value.trim(),industry:$("#mk-ind",m).value.trim(),price:$("#mk-price",m).value,discount_price:$("#mk-disc",m).value});
+
+function publishModal(tid,name){
+  const m=modal("Publish to marketplace",priceForm({title:name}),'<button class="btn" id="mk-go">Publish</button>');
+  wireEarn(m);
+  $("#mk-go",m).onclick=async e=>{
+    e.target.disabled=true;
+    try{await api("/api/market/publish",{method:"POST",body:Object.assign({template_id:tid},vals(m))});
+      closeModal();toast("Published to the marketplace","ok");S.tab="mine";render();}
+    catch(err){toast(err.message,"err");e.target.disabled=false;}
+  };
+}
+function editModal(id){
+  const l=(S._mine||[]).find(x=>x.id===id);if(!l)return;
+  const m=modal("Edit listing",priceForm(l),'<button class="btn" id="mk-go">Save</button>');
+  wireEarn(m);
+  $("#mk-go",m).onclick=async e=>{
+    e.target.disabled=true;
+    try{await api("/api/market/"+id,{method:"PATCH",body:vals(m)});closeModal();toast("Saved","ok");render();}
+    catch(err){toast(err.message,"err");e.target.disabled=false;}
+  };
+}
+async function installModal(id){
+  const nums=(await api("/api/numbers")).numbers;
+  if(!nums.length){toast("Connect a WhatsApp number first","err");return;}
+  const m=modal("Install template",'<div class="help">The template is submitted to Meta on the number you choose and goes through Meta\'s normal approval.</div><label class="fl">WhatsApp number</label><select class="f" id="mk-n">'+nums.map(n=>'<option value="'+n.id+'">'+esc(n.display_phone||n.phone_number_id)+'</option>').join("")+'</select>','<button class="btn" id="mk-go">Install</button>');
+  $("#mk-go",m).onclick=async e=>{
+    e.target.disabled=true;
+    try{const r=await api("/api/market/"+id+"/install",{method:"POST",body:{number_id:+$("#mk-n",m).value}});
+      closeModal();toast("Submitted to Meta as “"+r.name+"” ("+r.status+"). Check the Templates page.","ok");}
+    catch(err){toast(err.message,"err");e.target.disabled=false;}
+  };
+}
+async function buy(id){
+  try{
+    const o=await api("/api/market/"+id+"/order",{method:"POST"});
+    await loadRzp();
+    const rz=new Razorpay({key:o.key_id,amount:o.amount,currency:o.currency,order_id:o.order_id,name:"DMvora Marketplace",description:o.description,theme:{color:"#2563eb"},
+      handler:async resp=>{
+        try{await api("/api/market/verify",{method:"POST",body:resp});toast("Payment successful. You can install the template now.","ok");render();}
+        catch(err){toast(err.message,"err");}
+      }});
+    rz.on("payment.failed",r=>toast((r.error&&r.error.description)||"Payment failed","err"));
+    rz.open();
+  }catch(err){toast(err.message,"err");}
+}
+async function onClick(e){
+  const t=e.target.closest("[data-tab],[data-search],[data-buy],[data-install],[data-publish],[data-edit],[data-toggle],[data-del]");
+  if(!t)return;
+  const ds=t.dataset;
+  try{
+    if(ds.tab){S.tab=ds.tab;render();}
+    else if("search" in ds)doSearch();
+    else if(ds.buy)buy(+ds.buy);
+    else if(ds.install)installModal(+ds.install);
+    else if(ds.publish)publishModal(+ds.publish,ds.name);
+    else if(ds.edit)editModal(+ds.edit);
+    else if(ds.toggle){await api("/api/market/"+ds.toggle,{method:"PATCH",body:{status:ds.st==="active"?"unlisted":"active"}});render();}
+    else if(ds.del){
+      const m=modal("Delete listing",'<div class="sub2" style="padding:12px 0">People who already bought it keep their access. Delete this listing?</div>','<button class="btn danger" id="mk-go">Delete</button>');
+      $("#mk-go",m).onclick=async()=>{try{await api("/api/market/"+ds.del,{method:"DELETE"});closeModal();render();}catch(err){toast(err.message,"err");}};
+    }
+  }catch(err){toast(err.message,"err");}
+}
+
+/* ---------- sidebar entry ---------- */
+window.openMarketplace=function(){S.tab="browse";render();};
+function addNav(){
+  const nav=$(".sidebar .nav");
+  if(!nav||$("#mk-nav"))return;
+  const a=document.createElement("a");
+  a.id="mk-nav";a.href="#";a.className="nav-link";a.innerHTML="<span>🛒</span> Marketplace";
+  a.onclick=ev=>{ev.preventDefault();document.querySelectorAll(".sidebar .nav-link.active").forEach(x=>x.classList.remove("active"));a.classList.add("active");window.openMarketplace();};
+  nav.appendChild(a);
+}
+setInterval(addNav,1000);addNav();
+})();
+</script>
+</body></html>
