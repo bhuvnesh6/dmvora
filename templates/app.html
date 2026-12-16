@@ -178,7 +178,7 @@ async function openTplSend(leadId){
 
 /* ───────── leads ───────── */
 PAGES.leads=async()=>{
-  view(`${sectionHead('CONTACT DATABASE','Leads','Every new WhatsApp sender is saved against the number they contacted.',`<select class="f" id="lst" style="width:130px" onchange="leadsLoad()"><option value="">All status</option>${['new','contacted','qualified','won','lost'].map(s=>`<option>${s}</option>`).join('')}</select><input class="search-input" id="lq" placeholder="Search name or phone…" oninput="clearTimeout(window._lt);window._lt=setTimeout(leadsLoad,300)"><a class="btn light" href="/api/leads/export">⬇ CSV</a>`)}
+  view(`${sectionHead('CONTACT DATABASE','Leads','Every new WhatsApp sender is saved against the number they contacted.',`<select class="f" id="lst" style="width:130px" onchange="leadsLoad()"><option value="">All status</option>${['new','contacted','qualified','won','lost'].map(s=>`<option>${s}</option>`).join('')}</select><input class="search-input" id="lq" placeholder="Search name or phone…" oninput="clearTimeout(window._lt);window._lt=setTimeout(leadsLoad,300)"><a class="btn light" href="/api/leads/export">⬇ CSV</a>${perm('templates')?'<button class="btn light" onclick="audNew()">＋ Audience</button><button class="btn primary" onclick="audImport()">⬆ Import CSV / Excel</button>':''}`)}
   <div class="panel table-wrap"><table><thead><tr><th>CONTACT</th><th>PHONE</th><th>WHATSAPP NUMBER</th><th>STATUS</th><th>FORM DETAILS</th><th>CREATED</th><th></th></tr></thead><tbody id="lrows"></tbody></table></div>`);leadsLoad()};
 async function leadsLoad(){
   const d=await api(`/api/leads?q=${encodeURIComponent($('lq').value)}&status=${$('lst').value}`);
@@ -544,6 +544,61 @@ PAGES.payments=async()=>{
   view(`${sectionHead('ROOT ADMIN','Payments','Total collected: <b>'+money(total)+'</b>')}
   <div class="panel table-wrap"><table><thead><tr><th>CLIENT</th><th>PLAN</th><th>AMOUNT</th><th>STATUS</th><th>PAYMENT ID</th><th>DATE</th></tr></thead><tbody>${d.payments.length?d.payments.map(p=>`<tr><td><b>${esc(p.user_name)}</b><small style="display:block">${esc(p.user_email)}</small></td><td>${esc(p.plan_name)}</td><td>${money(p.amount)}</td><td><span class="badge ${p.status==='paid'?'green':'amber'}">${p.status}</span></td><td><small>${esc(p.rzp_payment_id||'—')}</small></td><td>${fmtD(p.paid_at||p.created_at)}</td></tr>`).join(''):'<tr><td colspan="6"><div class="empty-state">No payments yet.</div></td></tr>'}</tbody></table></div>`)};
 
+
+/* ───────── campaigns ───────── */
+$('page-media').insertAdjacentHTML('afterend','<section class="page dx" id="page-campaigns"></section>');
+TITLES.campaigns=CRUMB.campaigns='Campaigns';SVG.campaigns='<path d="M3 11l18-8-8 18-2-8z"/>';
+NAV[0][1].push(['campaigns','Campaigns',()=>perm('templates')]);
+const goOld=go;go=p=>{const m=$('mk-root');if(m)m.style.display='none';return goOld(p)};
+PAGES.campaigns=async()=>{
+  clearTimers();if(!S.nid)return view(emptyNumber());
+  const [a,c]=await Promise.all([api('/api/audiences?number_id='+S.nid),api('/api/campaigns?number_id='+S.nid)]);
+  if(S.page!=='campaigns')return;S.aud=a.audiences;
+  view(`${sectionHead('BROADCAST','Campaigns','Send approved templates to an audience.',`<a class="btn light" target="_blank" href="https://business.facebook.com/billing_hub">Meta funds ↗</a><button class="btn light" onclick="audNew()">＋ Audience</button><button class="btn primary" onclick="campNew()">＋ Campaign</button>`)}
+  <div class="panel table-wrap"><table><thead><tr><th>AUDIENCE</th><th>CONTACTS</th><th></th></tr></thead><tbody>${S.aud.map(x=>`<tr><td>${esc(x.name)}</td><td>${x.total}</td><td class="tr"><button class="btn sm light" onclick="audImport(${x.id})">Import CSV / Excel</button></td></tr>`).join('')||'<tr><td colspan="3">Create an audience first.</td></tr>'}</tbody></table></div>
+  <div class="panel table-wrap"><table><thead><tr><th>CAMPAIGN</th><th>STATUS</th><th>SENT</th><th>DELIVERED</th><th>READ</th><th>FAILED</th><th></th></tr></thead><tbody>${c.campaigns.map(x=>`<tr><td>${esc(x.name)}${x.error?`<small style="display:block;color:var(--dx-red)">${esc(x.error)}</small>`:''}</td><td>${x.status}</td><td>${x.sent||0}/${x.total}</td><td>${x.delivered||0}</td><td>${x.seen||0}</td><td>${x.failed||0}</td>
+   <td class="tr">${x.status==='done'?'':`${x.status==='running'?`<button class="btn sm light" onclick="campAct(${x.id},'pause')">Pause</button> `:''}<button class="btn sm light" onclick="campAct(${x.id},'start')">Resume</button>`}</td></tr>`).join('')||'<tr><td colspan="7">No campaigns yet.</td></tr>'}</tbody></table></div>`);
+  if(c.campaigns.some(x=>x.status==='running'))S.timers.push(setTimeout(PAGES.campaigns,5000))};
+async function campAct(id,act){try{await api(`/api/campaigns/${id}/${act}`,{method:'POST',body:{}});PAGES.campaigns()}catch(e){toast(e.message,'err')}}
+const audReload=()=>S.page==='leads'?leadsLoad():PAGES.campaigns();
+function audNew(){
+  if(!S.nid)return toast('Connect a WhatsApp number first','err');
+  modal({title:'New audience',body:'<label class="fl">Name</label><input class="f" id="an">',buttons:[['Create','primary',async e=>{
+    const r=await api('/api/audiences',{method:'POST',body:{number_id:S.nid,name:$('an').value}});closeModal(e);await audReload();audImport(r.id)}]]})}
+async function audImport(id){
+  if(!S.nid)return toast('Connect a WhatsApp number first','err');
+  let list;try{list=(await api('/api/audiences?number_id='+S.nid)).audiences}catch(e){return toast(e.message,'err')}
+  let file,ready=false,newAud;
+  modal({title:'Import contacts',wide:true,body:`<label class="fl">Audience</label><select class="f" id="imA" onchange="$('imNew').classList.toggle('hidden',!!this.value)"><option value="">＋ Create new audience</option>${list.map(a=>`<option value="${a.id}" ${a.id===id?'selected':''}>${esc(a.name)} (${a.total})</option>`).join('')}</select>
+    <div id="imNew" class="${id?'hidden':''}"><label class="fl">New audience name</label><input class="f" id="imN"></div>
+    <label class="fl">CSV or Excel (.xlsx) file</label><input type="file" id="imf" accept=".csv,.xlsx" class="f"><div id="imm"></div>`,
+  buttons:[['Cancel','light',e=>closeModal(e)],['Import','primary',async e=>{
+    if(!ready)throw new Error('Choose a file first');
+    if($('phone_col').value==='-1')throw new Error('Select the phone number column');
+    let aid=$('imA').value||newAud;
+    if(!aid){const name=$('imN').value.trim();if(!name)throw new Error('Enter an audience name');
+      aid=newAud=(await api('/api/audiences',{method:'POST',body:{number_id:S.nid,name}})).id}
+    const fd=new FormData();fd.append('file',file);['name_col','phone_col','cc'].forEach(k=>fd.append(k,$(k).value));
+    const r=await api(`/api/audiences/${aid}/import`,{method:'POST',body:fd});
+    closeModal(e);toast(`Imported ${r.imported}, skipped ${r.skipped}`,'ok');audReload()}]]});
+  $('imf').onchange=async ev=>{ready=false;$('imm').innerHTML='';file=ev.target.files[0];if(!file)return;
+    const fd=new FormData();fd.append('file',file);
+    try{const p=await api('/api/import/preview',{method:'POST',body:fd});
+      const sel=(k,v)=>`<select class="f" id="${k}"><option value="-1">— select —</option>${p.columns.map((c,i)=>`<option value="${i}" ${i===v?'selected':''}>${esc(c)}</option>`).join('')}</select>`;
+      $('imm').innerHTML=`<div class="row3"><div><label class="fl">Name column</label>${sel('name_col',p.name_col)}</div><div><label class="fl">Phone column</label>${sel('phone_col',p.phone_col)}</div><div><label class="fl">Country code</label><input class="f" id="cc" value="91"></div></div>
+        <p class="sub2 mt">${p.total} rows. Preview:</p><div class="table-wrap"><table><tr>${p.columns.map(c=>`<th>${esc(c)}</th>`).join('')}</tr>${p.sample.map(r=>`<tr>${r.map(v=>`<td>${esc(v)}</td>`).join('')}</tr>`).join('')}</table></div>`;
+      ready=true}
+    catch(x){toast(x.message,'err')}}}
+async function campNew(){
+  const list=(await api('/api/templates?number_id='+S.nid)).templates.filter(t=>t.status==='APPROVED');let hm=null;
+  const opts=l=>'<option value="">— Select —</option>'+l.map(x=>`<option value="${x.id}">${esc(x.meta_name||x.name)}</option>`).join('');
+  modal({title:'New campaign',wide:true,body:`<label class="fl">Name</label><input class="f" id="cn"><label class="fl">Audience</label><select class="f" id="ca" onchange="$('ct').onchange()"><option value="">— Select —</option><option value="all">All leads of this number</option>${S.aud.map(x=>`<option value="${x.id}">${esc(x.name)} (${x.total})</option>`).join('')}</select><label class="fl">Template</label><select class="f" id="ct">${opts(list)}</select><div id="cv2"></div>`,
+   buttons:[['Start sending','wa',async e=>{await api('/api/campaigns',{method:'POST',body:{number_id:S.nid,name:$('cn').value,audience_id:$('ca').value,template_id:$('ct').value,header_media_id:hm&&hm.id,variables:[...e.querySelectorAll('.cvv')].map(i=>i.value)}});closeModal(e);PAGES.campaigns()}]]});
+  $('ct').onchange=()=>{const t=list.find(x=>x.id==$('ct').value),a=S.aud.find(x=>x.id==$('ca').value);hm=null;if(!t)return $('cv2').innerHTML='';
+    const fields=['first_name','name','phone',...(a?a.columns:[])];
+    $('cv2').innerHTML=`<div class="tplbody mt">${esc(t.body_text)}</div>`+Array.from({length:t.body_vars},(_,i)=>`<label class="fl">Variable {{${i+1}}}</label><div class="flex"><input class="f grow cvv" placeholder="Text or {field}"><select class="f" style="width:160px" onchange="if(this.value)this.previousElementSibling.value='{'+this.value+'}'"><option value="">Map a field</option>${fields.map(f=>`<option>${esc(f)}</option>`).join('')}</select></div>`).join('')
+      +(['image','video','document'].includes(t.header_format)?'<div class="attach"><span id="chm">Saved header file</span><button class="btn sm light" id="chp">Choose file</button></div>':'');
+    if($('chp'))$('chp').onclick=()=>pickMedia(t.header_format,m=>{hm=m;$('chm').textContent=m.filename})}}  
 /* ───────── boot ───────── */
 (async()=>{try{await loadMe();await loadNumbers();go(S.me.plan.active||role()==='admin'?'overview':'billing')}
   catch(e){if(e.status!==401)document.getElementById('page-overview').innerHTML=`<div class="empty-state"><b>Could not load</b>${esc(e.message)}</div>`}})();
@@ -592,7 +647,8 @@ function root(){
   const c=$(".main .content")||$(".content")||$("main");
   if(!c)return null;
   let r=$("#mk-root");
-  if(!r||!c.contains(r)){c.innerHTML='<div class="dx" id="mk-root"></div>';r=$("#mk-root");}
+  if(!r){r=document.createElement("div");r.className="dx";r.id="mk-root";c.appendChild(r);}
+  document.querySelectorAll(".page").forEach(p=>p.classList.remove("active"));r.style.display="";
   return r;
 }
 function shell(){

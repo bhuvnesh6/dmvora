@@ -1346,7 +1346,7 @@ def api_inbox():
       (SELECT direction FROM messages m WHERE m.lead_id=l.id ORDER BY m.id DESC LIMIT 1) last_direction,
       (SELECT created_at FROM messages m WHERE m.lead_id=l.id ORDER BY m.id DESC LIMIT 1) last_at,
       (SELECT created_at FROM messages m WHERE m.lead_id=l.id AND m.direction='in' ORDER BY m.id DESC LIMIT 1) last_in_at
-      FROM leads l WHERE l.number_id=?"""
+      FROM leads l WHERE l.number_id=? AND EXISTS(SELECT 1 FROM messages x WHERE x.lead_id=l.id)"""
     if q:
         sql += " AND (l.name LIKE ? OR l.phone LIKE ?)"
         args += [f"%{q}%", f"%{q}%"]
@@ -1453,7 +1453,7 @@ def api_leads():
     if st in LEAD_STATUSES:
         sql += " AND l.status=?"
         args.append(st)
-    sql += " ORDER BY l.updated_at DESC LIMIT 1000"
+    sql += " ORDER BY l.updated_at DESC LIMIT 10000"
     with db() as c:
         rows = [dict(r) for r in c.execute(sql, args)]
     for r in rows:
@@ -2688,6 +2688,215 @@ def market_install(lid):
         return bad(err)
     return jsonify(installed=True, name=name, status=status)
 
+
+# ───────────── audiences, import, campaigns ─────────────
+with db() as c:
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS audiences(id INTEGER PRIMARY KEY, number_id INTEGER NOT NULL REFERENCES numbers(id) ON DELETE CASCADE,
+      name TEXT, columns_json TEXT DEFAULT '[]', created_at TEXT);
+    CREATE TABLE IF NOT EXISTS audience_leads(audience_id INTEGER REFERENCES audiences(id) ON DELETE CASCADE,
+      lead_id INTEGER REFERENCES leads(id) ON DELETE CASCADE, attrs TEXT, PRIMARY KEY(audience_id,lead_id));
+    CREATE TABLE IF NOT EXISTS campaigns(id INTEGER PRIMARY KEY, number_id INTEGER NOT NULL REFERENCES numbers(id) ON DELETE CASCADE,
+      name TEXT, template_id INTEGER, audience_id INTEGER, variables_json TEXT, header_media_id INTEGER, status TEXT, created_at TEXT);
+    CREATE TABLE IF NOT EXISTS campaign_recipients(id INTEGER PRIMARY KEY, campaign_id INTEGER REFERENCES campaigns(id) ON DELETE CASCADE,
+      lead_id INTEGER REFERENCES leads(id) ON DELETE CASCADE, status TEXT DEFAULT 'pending', error TEXT, wa_message_id TEXT);
+    """)
+
+
+def own_row(table, rid):
+    r = db_rows(f"SELECT * FROM {table} WHERE id=?", (rid,))
+    return dict(r[0]) if r and accessible_number(r[0]["number_id"]) else None
+
+
+def read_sheet(f):
+    name, data = (f.filename or "").lower(), f.read()
+    if name.endswith(".xlsx"):
+        from openpyxl import load_workbook
+        ws = load_workbook(io.BytesIO(data), read_only=True, data_only=True).active
+        rows = [["" if v is None else str(int(v) if isinstance(v, float) and v.is_integer() else v).strip() for v in r]
+                for r in ws.iter_rows(values_only=True)]
+    elif name.endswith(".csv"):
+        rows = [[v.strip() for v in r] for r in csv.reader(io.StringIO(data.decode("utf-8-sig", "replace")))]
+    else:
+        raise ValueError("Upload a .csv or .xlsx file")
+    rows = [r for r in rows if any(r)]
+    if not 2 <= len(rows) <= 5001:
+        raise ValueError("The file needs a header row and 1 to 5000 contacts")
+    return [h or f"Column {i + 1}" for i, h in enumerate(rows[0])], rows[1:]
+
+
+@app.post("/api/import/preview")
+@api_auth(perm="templates")
+def import_preview():
+    try:
+        cols, rows = read_sheet(request.files["file"])
+    except Exception as e:
+        return bad(f"Could not read file: {e}")
+    def guess(words, skip=-1):
+        return next((i for w in words for i, h in enumerate(cols) if i != skip and w in h.lower()), -1)
+    name_col = guess(["name"])
+    return jsonify(columns=cols, sample=rows[:3], total=len(rows), name_col=name_col,
+                   phone_col=guess(["phone", "mobile", "whatsapp", "number", "contact"], name_col))
+
+
+@app.get("/api/audiences")
+@api_auth(perm="templates")
+def audiences_list():
+    n = accessible_number(request.args.get("number_id", type=int))
+    rows = db_rows("""SELECT a.*, (SELECT COUNT(*) FROM audience_leads x WHERE x.audience_id=a.id) total
+                      FROM audiences a WHERE number_id=? ORDER BY id DESC""", (n["id"],)) if n else []
+    return jsonify(audiences=[{**dict(r), "columns": json.loads(r["columns_json"])} for r in rows])
+
+
+@app.post("/api/audiences")
+@api_auth(perm="templates")
+def audience_create():
+    d = request.get_json(silent=True) or {}
+    n = accessible_number(_int(d.get("number_id")))
+    name = str(d.get("name") or "").strip()[:80]
+    if not n or not name:
+        return bad("Enter an audience name")
+    with db() as c:
+        aid = c.execute("INSERT INTO audiences(number_id,name,created_at) VALUES(?,?,?)", (n["id"], name, now_iso())).lastrowid
+    return jsonify(id=aid)
+
+
+@app.post("/api/audiences/<int:aid>/import")
+@api_auth(perm="templates")
+def audience_import(aid):
+    a = own_row("audiences", aid)
+    if not a:
+        return bad("Audience not found", 404)
+    try:
+        cols, rows = read_sheet(request.files["file"])
+    except Exception as e:
+        return bad(f"Could not read file: {e}")
+    pc, nc = _int(request.form.get("phone_col"), -1), _int(request.form.get("name_col"), -1)
+    cc = digits(request.form.get("cc"))
+    if not 0 <= pc < len(cols):
+        return bad("Choose the phone number column")
+    added = skipped = 0
+    extra = [(i, h) for i, h in enumerate(cols) if i not in (pc, nc)]
+    with db() as c:
+        for r in rows:
+            r = r + [""] * (len(cols) - len(r))
+            phone = digits(r[pc])
+            if len(phone) == 11 and phone.startswith("0"):
+                phone = phone[1:]
+            if len(phone) == 10:
+                phone = cc + phone
+            if not 10 <= len(phone) <= 15 or "E+" in r[pc].upper():
+                skipped += 1
+                continue
+            name = r[nc][:100] if 0 <= nc < len(cols) else ""
+            c.execute("INSERT OR IGNORE INTO leads(number_id,phone,name,source,created_at,updated_at) VALUES(?,?,?,'import',?,?)",
+                      (a["number_id"], phone, name or phone, now_iso(), now_iso()))
+            if name:
+                c.execute("UPDATE leads SET name=? WHERE number_id=? AND phone=? AND name=phone", (name, a["number_id"], phone))
+            lid = c.execute("SELECT id FROM leads WHERE number_id=? AND phone=?", (a["number_id"], phone)).fetchone()["id"]
+            c.execute("INSERT OR REPLACE INTO audience_leads VALUES(?,?,?)",
+                      (aid, lid, json.dumps({h: r[i] for i, h in extra}, ensure_ascii=False)))
+            added += 1
+        merged = list(dict.fromkeys(json.loads(a["columns_json"]) + [h for _, h in extra]))
+        c.execute("UPDATE audiences SET columns_json=? WHERE id=?", (json.dumps(merged), aid))
+    return jsonify(imported=added, skipped=skipped)
+
+
+def set_campaign(cid, status):
+    with db() as c:
+        c.execute("UPDATE campaigns SET status=? WHERE id=?", (status, cid))
+
+
+def run_campaign(cid):
+    while True:
+        r = db_rows("SELECT * FROM campaigns WHERE id=? AND status='running'", (cid,))
+        if not r:
+            return
+        cp = r[0]
+        n = get_number(cp["number_id"])
+        tpl = get_template(cp["template_id"], cp["number_id"])
+        if not n or not tpl or not plan_info(n["owner_id"])["active"]:
+            return set_campaign(cid, "paused")
+        nxt = db_rows("""SELECT l.*, r.id rid, al.attrs FROM campaign_recipients r JOIN leads l ON l.id=r.lead_id
+                         LEFT JOIN audience_leads al ON al.lead_id=l.id AND al.audience_id=?
+                         WHERE r.campaign_id=? AND r.status='pending' LIMIT 1""", (cp["audience_id"], cid))
+        if not nxt:
+            return set_campaign(cid, "done")
+        lead = dict(nxt[0])
+        with db() as c:   # claim first so nobody gets the message twice
+            if not c.execute("UPDATE campaign_recipients SET status='sending' WHERE id=? AND status='pending'", (lead["rid"],)).rowcount:
+                continue
+        try:
+            attrs = json.loads(lead.get("attrs") or "{}")
+            for k in ("name", "first_name", "phone"):
+                attrs.pop(k, None)
+            values = [re.sub(r"\{([^{}]+)\}", lambda m: attrs.get(m[1], m[0]), v) for v in json.loads(cp["variables_json"])]
+            res = send_template(n, lead, tpl, values, cp["header_media_id"])
+        except Exception as e:
+            res = {"success": False, "error": str(e)}
+        with db() as c:
+            c.execute("UPDATE campaign_recipients SET status=?,error=?,wa_message_id=? WHERE id=?",
+                      ("sent" if res["success"] else "failed", res.get("error"), res.get("message_id"), lead["rid"]))
+        time.sleep(0.2)
+
+
+def start_campaign(cid):
+    set_campaign(cid, "running")
+    threading.Thread(target=run_campaign, args=(cid,), daemon=True).start()
+
+
+@app.get("/api/campaigns")
+@api_auth(perm="templates")
+def campaigns_list():
+    n = accessible_number(request.args.get("number_id", type=int))
+    rows = db_rows("""SELECT cp.id,cp.name,cp.status, COUNT(r.id) total, SUM(r.status='sent') sent,
+        SUM(r.status='failed' OR IFNULL(m.status,'')='failed') failed, SUM(IFNULL(m.status,'') IN ('delivered','read')) delivered,
+        SUM(IFNULL(m.status,'')='read') seen, MAX(r.error) error
+        FROM campaigns cp LEFT JOIN campaign_recipients r ON r.campaign_id=cp.id
+        LEFT JOIN messages m ON m.wa_message_id=r.wa_message_id
+        WHERE cp.number_id=? GROUP BY cp.id ORDER BY cp.id DESC""", (n["id"],)) if n else []
+    return jsonify(campaigns=[dict(r) for r in rows])
+
+
+@app.post("/api/campaigns")
+@api_auth(perm="templates")
+def campaign_create():
+    d = request.get_json(silent=True) or {}
+    n = accessible_number(_int(d.get("number_id")))
+    all_leads = d.get("audience_id") == "all"
+    a = None if all_leads else own_row("audiences", _int(d.get("audience_id")))
+    tpl = get_template(_int(d.get("template_id")), n["id"]) if n else None
+    if not tpl or tpl["status"] != "APPROVED" or (not all_leads and (not a or a["number_id"] != n["id"])):
+        return bad("Choose an approved template and an audience")
+    info = template_parts(json.loads(tpl["components_json"]))
+    values = [str(v).strip() for v in d.get("variables") or []]
+    if len(values) != info["body_vars"] or not all(values):
+        return bad("Fill in every template variable")
+    media_id = _int(d.get("header_media_id")) or tpl["header_media_id"]
+    if info["header_format"] in ("image", "video", "document") and not get_media(media_id, n["owner_id"]):
+        return bad("Choose a header file")
+    if all_leads:
+        aid, key, src = 0, n["id"], "SELECT id FROM leads WHERE number_id=?"
+    else:
+        aid, key, src = a["id"], a["id"], "SELECT lead_id FROM audience_leads WHERE audience_id=?"
+    if not db_rows(src + " LIMIT 1", (key,)):
+        return bad("No contacts to send to. Import leads first.")
+    with db() as c:
+        cid = c.execute("""INSERT INTO campaigns(number_id,name,template_id,audience_id,variables_json,header_media_id,status,created_at)
+                           VALUES(?,?,?,?,?,?,'paused',?)""",
+                        (n["id"], str(d.get("name") or "Campaign")[:80], tpl["id"], aid, json.dumps(values), media_id, now_iso())).lastrowid
+        c.execute(f"INSERT INTO campaign_recipients(campaign_id,lead_id) SELECT ?,* FROM ({src})", (cid, key))
+    start_campaign(cid)
+    return jsonify(id=cid)
+
+
+@app.post("/api/campaigns/<int:cid>/<action>")
+@api_auth(perm="templates")
+def campaign_action(cid, action):
+    if not own_row("campaigns", cid):
+        return bad("Campaign not found", 404)
+    start_campaign(cid) if action == "start" else set_campaign(cid, "paused")
+    return jsonify(ok=True)
 
 @app.errorhandler(413)
 def too_large(_):
